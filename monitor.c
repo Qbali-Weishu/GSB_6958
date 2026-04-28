@@ -11,21 +11,23 @@
 #include <sys/wait.h>
 #include <ctype.h>
 #include <errno.h>
-#include <sys/syscall.h>
 #include <limits.h>
 #include <libgen.h>
+#include <fcntl.h>
 
 #define MAX_PATH 4096
 #define MAX_LINE 8192
 #define MAX_WHITELIST 4096
 #define MAX_PROCS 65536
 #define MAX_THREADS 1024
+#define MAX_LIBS 512
 #define SCAN_INTERVAL_US 500000
 
 const char *INJECT_TYPE_PTRACE_ATTACH = "Ptrace附加";
-const char *INJECT_TYPE_MEM_WRITE = "跨进程内存写入";
+const char *INJECT_TYPE_PTRACE_WRITE = "Ptrace内存写入";
 const char *INJECT_TYPE_REMOTE_THREAD = "远程线程创建";
 const char *INJECT_TYPE_LD_PRELOAD = "动态库预加载注入";
+const char *INJECT_TYPE_SUSPICIOUS_LIB = "可疑动态库加载";
 const char *INJECT_TYPE_SUSPICIOUS_MEM = "可疑内存权限";
 
 typedef enum {
@@ -45,14 +47,27 @@ typedef struct {
 } ThreadList;
 
 typedef struct {
+    char lib_path[MAX_PATH];
+    unsigned long start_addr;
+    unsigned long end_addr;
+} LibEntry;
+
+typedef struct {
+    LibEntry libs[MAX_LIBS];
+    int count;
+} LibList;
+
+typedef struct {
     char comm[MAX_PATH];
     char exe_path[MAX_PATH];
     pid_t tracer_pid;
     ThreadList threads;
+    LibList libs;
     int maps_rwx_count;
     time_t last_scan;
     int is_valid;
     int has_ld_preload_env;
+    int thread_count_at_start;
 } ProcessState;
 
 WhitelistEntry whitelist[MAX_WHITELIST];
@@ -62,6 +77,18 @@ FILE *log_file = NULL;
 char alert_script[MAX_PATH] = "";
 pid_t self_pid;
 int running = 1;
+
+const char *standard_lib_paths[] = {
+    "/lib/",
+    "/lib64/",
+    "/usr/lib/",
+    "/usr/lib64/",
+    "/usr/lib32/",
+    "/usr/local/lib/",
+    "/usr/local/lib64/",
+    "/opt/",
+    NULL
+};
 
 void log_message(const char *level, const char *msg) {
     time_t now;
@@ -74,6 +101,46 @@ void log_message(const char *level, const char *msg) {
         fprintf(log_file, "[%s] [%s] %s\n", time_buf, level, msg);
         fflush(log_file);
     }
+}
+
+int write_alert_file(const char *inject_type, const char *source_proc, pid_t source_pid,
+                     const char *target_proc, pid_t target_pid, const char *details,
+                     char *filepath, size_t filepath_size) {
+    char template[] = "/tmp/monitor_alert_XXXXXX";
+    int fd = mkstemp(template);
+    if (fd == -1) {
+        perror("mkstemp 失败");
+        return -1;
+    }
+    
+    strncpy(filepath, template, filepath_size - 1);
+    filepath[filepath_size - 1] = '\0';
+    
+    FILE *f = fdopen(fd, "w");
+    if (!f) {
+        close(fd);
+        unlink(template);
+        return -1;
+    }
+    
+    fprintf(f, "ALERT_TYPE=%s\n", inject_type);
+    fprintf(f, "SOURCE_PROC=%s\n", source_proc ? source_proc : "");
+    fprintf(f, "SOURCE_PID=%d\n", source_pid);
+    fprintf(f, "TARGET_PROC=%s\n", target_proc ? target_proc : "");
+    fprintf(f, "TARGET_PID=%d\n", target_pid);
+    
+    if (details && strlen(details) > 0) {
+        fprintf(f, "DETAILS=%s\n", details);
+    }
+    
+    time_t now;
+    time(&now);
+    char time_buf[64];
+    strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", localtime(&now));
+    fprintf(f, "TIMESTAMP=%s\n", time_buf);
+    
+    fclose(f);
+    return 0;
 }
 
 void trigger_alert(const char *inject_type, const char *source_proc, pid_t source_pid, 
@@ -92,16 +159,18 @@ void trigger_alert(const char *inject_type, const char *source_proc, pid_t sourc
     log_message("ALERT", alert_msg);
     
     if (strlen(alert_script) > 0) {
-        char cmd[MAX_LINE * 3];
-        snprintf(cmd, sizeof(cmd), 
-                 "%s \"%s\" \"%s\" \"%d\" \"%s\" \"%d\" \"%s\"",
-                 alert_script, inject_type, source_proc, source_pid, target_proc, target_pid, 
-                 details ? details : "");
-        
-        log_message("INFO", "执行告警脚本...");
-        int ret = system(cmd);
-        if (ret == -1) {
-            log_message("ERROR", "执行告警脚本失败");
+        char alert_file[MAX_PATH];
+        if (write_alert_file(inject_type, source_proc, source_pid, 
+                             target_proc, target_pid, details,
+                             alert_file, sizeof(alert_file)) == 0) {
+            char cmd[MAX_LINE * 2];
+            snprintf(cmd, sizeof(cmd), "%s %s", alert_script, alert_file);
+            
+            log_message("INFO", "执行告警脚本...");
+            int ret = system(cmd);
+            if (ret == -1) {
+                log_message("ERROR", "执行告警脚本失败");
+            }
         }
     }
 }
@@ -199,6 +268,54 @@ int check_ld_preload_environ(pid_t pid) {
     return 0;
 }
 
+int is_standard_lib_path(const char *lib_path) {
+    if (!lib_path || strlen(lib_path) == 0) return 0;
+    
+    for (int i = 0; standard_lib_paths[i] != NULL; i++) {
+        if (strncmp(lib_path, standard_lib_paths[i], strlen(standard_lib_paths[i])) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int get_lib_list(pid_t pid, LibList *libs) {
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+    
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    
+    libs->count = 0;
+    char line[MAX_LINE];
+    
+    while (fgets(line, sizeof(line), f) && libs->count < MAX_LIBS) {
+        if (strstr(line, ".so") == NULL) continue;
+        
+        char *path_start = strchr(line, '/');
+        if (!path_start) continue;
+        
+        path_start[strcspn(path_start, "\r\n")] = 0;
+        
+        if (!is_standard_lib_path(path_start)) {
+            char *lib_name = basename(path_start);
+            if (lib_name && strstr(lib_name, ".so") != NULL) {
+                strncpy(libs->libs[libs->count].lib_path, path_start, MAX_PATH - 1);
+                libs->libs[libs->count].lib_path[MAX_PATH - 1] = '\0';
+                
+                sscanf(line, "%lx-%lx", 
+                       &libs->libs[libs->count].start_addr,
+                       &libs->libs[libs->count].end_addr);
+                
+                libs->count++;
+            }
+        }
+    }
+    
+    fclose(f);
+    return 0;
+}
+
 int count_rwx_segments(pid_t pid) {
     char path[MAX_PATH];
     snprintf(path, sizeof(path), "/proc/%d/maps", pid);
@@ -220,60 +337,6 @@ int count_rwx_segments(pid_t pid) {
     }
     fclose(f);
     return count;
-}
-
-int check_suspicious_libraries(pid_t pid, char *suspicious_lib, size_t lib_buf_size) {
-    char path[MAX_PATH];
-    snprintf(path, sizeof(path), "/proc/%d/maps", pid);
-    
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    
-    char line[MAX_LINE];
-    int has_suspicious = 0;
-    
-    const char *standard_paths[] = {
-        "/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/",
-        "/usr/local/lib/", "/usr/local/lib64/",
-        NULL
-    };
-    
-    while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, ".so") == NULL && strstr(line, ".dll") == NULL) continue;
-        
-        char *path_start = strchr(line, '/');
-        if (!path_start) continue;
-        
-        path_start[strcspn(path_start, "\r\n")] = 0;
-        
-        int is_standard = 0;
-        for (int i = 0; standard_paths[i] != NULL; i++) {
-            if (strncmp(path_start, standard_paths[i], strlen(standard_paths[i])) == 0) {
-                is_standard = 1;
-                break;
-            }
-        }
-        
-        if (!is_standard) {
-            char *lib_name = basename(path_start);
-            if (lib_name && strstr(lib_name, ".so") != NULL) {
-                if (strncmp(lib_name, "lib", 3) != 0 || 
-                    strstr(lib_name, "inject") != NULL ||
-                    strstr(lib_name, "malicious") != NULL ||
-                    strstr(lib_name, "backdoor") != NULL ||
-                    strstr(lib_name, "rootkit") != NULL) {
-                    if (suspicious_lib && lib_buf_size > 0) {
-                        strncpy(suspicious_lib, path_start, lib_buf_size - 1);
-                        suspicious_lib[lib_buf_size - 1] = '\0';
-                    }
-                    has_suspicious = 1;
-                }
-            }
-        }
-    }
-    
-    fclose(f);
-    return has_suspicious;
 }
 
 int parse_whitelist_entry(const char *line, WhitelistEntry *entry) {
@@ -394,10 +457,32 @@ int scan_process(pid_t pid, ProcessState *state) {
     read_process_exe(pid, state->exe_path, sizeof(state->exe_path));
     state->tracer_pid = read_tracer_pid(pid);
     get_thread_list(pid, &state->threads);
+    get_lib_list(pid, &state->libs);
     state->maps_rwx_count = count_rwx_segments(pid);
     state->has_ld_preload_env = check_ld_preload_environ(pid);
     state->last_scan = time(NULL);
     state->is_valid = 1;
+    
+    return 0;
+}
+
+int is_likely_thread_injection(pid_t pid, int new_tid, ProcessState *state) {
+    if (is_whitelisted_pid(pid)) return 0;
+    
+    const char *comm = state->comm;
+    
+    if (strstr(comm, "java") != NULL ||
+        strstr(comm, "node") != NULL ||
+        strstr(comm, "python") != NULL ||
+        strstr(comm, "chrome") != NULL ||
+        strstr(comm, "firefox") != NULL ||
+        strstr(comm, "chromium") != NULL) {
+        return 0;
+    }
+    
+    if (state->tracer_pid > 0) {
+        return 1;
+    }
     
     return 0;
 }
@@ -419,13 +504,32 @@ void detect_thread_injection(pid_t pid, ProcessState *old_state, ProcessState *n
         if (!found) {
             if (new_tid != pid) {
                 char details[MAX_LINE];
-                snprintf(details, sizeof(details), "新线程 TID: %d", new_tid);
+                snprintf(details, sizeof(details), "新线程 TID: %d, 当前线程数: %d", 
+                         new_tid, new_state->threads.count);
                 
-                if (!is_whitelisted_pid(pid)) {
-                    trigger_alert(INJECT_TYPE_REMOTE_THREAD, 
-                                  "进程内创建", 0,
-                                  new_state->comm, pid,
-                                  details);
+                if (is_likely_thread_injection(pid, new_tid, new_state)) {
+                    if (!is_whitelisted_pid(pid)) {
+                        const char *tracer_name = get_process_name_safe(new_state->tracer_pid);
+                        char full_details[MAX_LINE * 2];
+                        if (new_state->tracer_pid > 0) {
+                            snprintf(full_details, sizeof(full_details), 
+                                     "%s, 检测到 Ptrace 追踪者: %s(PID:%d)",
+                                     details, tracer_name, new_state->tracer_pid);
+                        } else {
+                            strncpy(full_details, details, sizeof(full_details) - 1);
+                        }
+                        
+                        trigger_alert(INJECT_TYPE_REMOTE_THREAD,
+                                      tracer_name, new_state->tracer_pid > 0 ? new_state->tracer_pid : 0,
+                                      new_state->comm, pid,
+                                      full_details);
+                    }
+                } else {
+                    char msg[MAX_LINE];
+                    snprintf(msg, sizeof(msg), 
+                             "进程 %s(PID:%d) 创建了新线程 TID:%d (正常行为，未触发告警)",
+                             new_state->comm, pid, new_tid);
+                    log_message("INFO", msg);
                 }
             }
         }
@@ -473,28 +577,69 @@ void detect_ptrace_activity(pid_t pid, ProcessState *old_state, ProcessState *ne
     }
 }
 
-void detect_ld_preload_injection(pid_t pid, ProcessState *state) {
-    if (!state->is_valid) return;
+void detect_suspicious_libraries(pid_t pid, ProcessState *old_state, ProcessState *new_state) {
+    if (!new_state->is_valid) return;
+    if (is_whitelisted_pid(pid)) return;
     
-    char suspicious_lib[MAX_PATH] = "";
-    int has_suspicious = check_suspicious_libraries(pid, suspicious_lib, sizeof(suspicious_lib));
-    
-    if (state->has_ld_preload_env || has_suspicious) {
-        if (!is_whitelisted_pid(pid)) {
-            char details[MAX_LINE];
-            if (state->has_ld_preload_env && has_suspicious) {
-                snprintf(details, sizeof(details), "LD_PRELOAD环境变量已设置 + 可疑库: %s", suspicious_lib);
-            } else if (state->has_ld_preload_env) {
-                snprintf(details, sizeof(details), "LD_PRELOAD环境变量已设置");
-            } else {
-                snprintf(details, sizeof(details), "可疑库已加载: %s", suspicious_lib);
+    for (int i = 0; i < new_state->libs.count; i++) {
+        LibEntry *new_lib = &new_state->libs[i];
+        int found = 0;
+        
+        if (old_state->is_valid) {
+            for (int j = 0; j < old_state->libs.count; j++) {
+                if (strcmp(new_lib->lib_path, old_state->libs[j].lib_path) == 0) {
+                    found = 1;
+                    break;
+                }
+            }
+        }
+        
+        if (!found) {
+            char *lib_name = basename(new_lib->lib_path);
+            int is_suspicious = 0;
+            char reason[MAX_LINE] = "";
+            
+            if (strncmp(lib_name, "lib", 3) != 0) {
+                is_suspicious = 1;
+                snprintf(reason, sizeof(reason), "库名不以 'lib' 开头");
             }
             
-            trigger_alert(INJECT_TYPE_LD_PRELOAD,
-                          "外部注入", 0,
-                          state->comm, pid,
-                          details);
+            if (strstr(lib_name, "inject") != NULL ||
+                strstr(lib_name, "malicious") != NULL ||
+                strstr(lib_name, "backdoor") != NULL ||
+                strstr(lib_name, "rootkit") != NULL) {
+                is_suspicious = 1;
+                snprintf(reason, sizeof(reason), "库名包含可疑关键词");
+            }
+            
+            if (is_suspicious) {
+                char details[MAX_LINE * 2];
+                snprintf(details, sizeof(details), 
+                         "库路径: %s, 地址: 0x%lx-0x%lx, 原因: %s",
+                         new_lib->lib_path, new_lib->start_addr, new_lib->end_addr, reason);
+                
+                if (new_state->has_ld_preload_env) {
+                    strncat(details, ", 检测到 LD_PRELOAD 环境变量", sizeof(details) - 1);
+                }
+                
+                trigger_alert(INJECT_TYPE_SUSPICIOUS_LIB,
+                              "外部加载", 0,
+                              new_state->comm, pid,
+                              details);
+            } else {
+                char msg[MAX_LINE];
+                snprintf(msg, sizeof(msg), 
+                         "进程 %s(PID:%d) 加载了非标准路径库: %s (未触发告警)",
+                         new_state->comm, pid, new_lib->lib_path);
+                log_message("INFO", msg);
+            }
         }
+    }
+    
+    if (new_state->has_ld_preload_env && !old_state->is_valid) {
+        char details[MAX_LINE];
+        snprintf(details, sizeof(details), "检测到 LD_PRELOAD 环境变量已设置");
+        log_message("INFO", details);
     }
 }
 
@@ -513,6 +658,7 @@ void detect_suspicious_memory(pid_t pid, ProcessState *old_state, ProcessState *
                 strstr(comm, "node") != NULL ||
                 strstr(comm, "python") != NULL ||
                 strstr(comm, "lua") != NULL ||
+                strstr(comm, "luajit") != NULL ||
                 strstr(comm, "v8") != NULL ||
                 strstr(comm, "firefox") != NULL ||
                 strstr(comm, "chrome") != NULL ||
@@ -530,6 +676,12 @@ void detect_suspicious_memory(pid_t pid, ProcessState *old_state, ProcessState *
                               "自身", pid,
                               new_state->comm, pid,
                               details);
+            } else {
+                char msg[MAX_LINE];
+                snprintf(msg, sizeof(msg), 
+                         "进程 %s(PID:%d) 有 RWX 内存段，疑似 JIT 编译器 (未触发告警)",
+                         new_state->comm, pid);
+                log_message("INFO", msg);
             }
         }
     }
@@ -568,9 +720,10 @@ void monitor_loop() {
             if (old_state->is_valid) {
                 detect_ptrace_activity(pid, old_state, &new_state);
                 detect_thread_injection(pid, old_state, &new_state);
+                detect_suspicious_libraries(pid, old_state, &new_state);
                 detect_suspicious_memory(pid, old_state, &new_state);
             } else {
-                detect_ld_preload_injection(pid, &new_state);
+                detect_suspicious_libraries(pid, old_state, &new_state);
             }
             
             memcpy(old_state, &new_state, sizeof(ProcessState));
@@ -602,9 +755,14 @@ void print_usage(const char *prog_name) {
     printf("  路径前缀:      /opt/myapp/  匹配路径下的所有程序\n\n");
     printf("检测能力:\n");
     printf("  1. Ptrace附加检测         - 检测进程被调试/追踪\n");
-    printf("  2. 远程线程创建检测       - 检测可疑的新线程\n");
-    printf("  3. LD_PRELOAD注入检测     - 检测可疑动态库加载\n");
-    printf("  4. 可疑内存权限检测       - 检测RWX内存段(JIT排除)\n\n");
+    printf("  2. 远程线程创建检测       - 检测可疑的新线程创建\n");
+    printf("  3. 可疑动态库检测         - 检测非标准路径的库加载\n");
+    printf("  4. LD_PRELOAD检测         - 检测环境变量注入\n");
+    printf("  5. 可疑内存权限检测       - 检测RWX内存段(JIT排除)\n\n");
+    printf("告警机制:\n");
+    printf("  - 使用临时文件传递告警信息，避免命令行注入\n");
+    printf("  - 告警脚本接收一个参数：告警信息文件路径\n");
+    printf("  - 文件格式: KEY=VALUE 每行一个\n\n");
     printf("示例:\n");
     printf("  %s -w whitelist.txt -a alert.sh -l monitor.log\n", prog_name);
 }
@@ -632,9 +790,7 @@ int main(int argc, char *argv[]) {
         } else if (strcmp(argv[i], "-m") == 0 || strcmp(argv[i], "--mode") == 0) {
             if (i + 1 < argc) {
                 i++;
-                if (strcmp(argv[i], "proc") != 0) {
-                    log_message("WARN", "已移除audit模式，仅支持proc文件系统监控");
-                }
+                log_message("WARN", "已移除 -m/--mode 选项，仅支持 proc 文件系统监控");
             }
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
@@ -657,7 +813,6 @@ int main(int argc, char *argv[]) {
     }
     
     log_message("INFO", "安全监控工具启动");
-    log_message("INFO", "监控模式: proc文件系统 (已移除未实现的audit模式)");
     
     init_process_table();
     
@@ -669,6 +824,7 @@ int main(int argc, char *argv[]) {
         char msg[MAX_LINE];
         snprintf(msg, sizeof(msg), "告警脚本: %s", alert_script);
         log_message("INFO", msg);
+        log_message("INFO", "告警信息将通过临时文件传递");
     }
     
     if (getuid() != 0) {

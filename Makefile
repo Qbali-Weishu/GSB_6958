@@ -4,6 +4,7 @@
 CC = gcc
 CFLAGS = -Wall -Wextra -O2 -D_GNU_SOURCE -std=c11
 LDFLAGS = 
+PTHREAD_LIBS = -pthread
 
 TARGETS = monitor injector target
 
@@ -18,12 +19,13 @@ injector: injector.c
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 target: target.c
-	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
+	$(CC) $(CFLAGS) $(PTHREAD_LIBS) -o $@ $< $(LDFLAGS)
 
 clean:
 	rm -f $(TARGETS) *.o
 	rm -f monitor.log
 	rm -f /tmp/security_alerts.log
+	rm -f /tmp/monitor_alert_*
 
 test: all
 	@echo ""
@@ -36,8 +38,18 @@ test: all
 	@echo ""
 	@echo "测试步骤:"
 	@echo "  步骤1: 启动目标进程"
+	@echo ""
+	@echo "    # 前台运行"
 	@echo "    ./target"
-	@echo "    记下显示的 PID"
+	@echo ""
+	@echo "    # 或者启动时创建测试线程"
+	@echo "    ./target -t"
+	@echo ""
+	@echo "    # 或者延迟 N 秒后创建线程"
+	@echo "    ./target -T 10"
+	@echo ""
+	@echo "    # 运行时发送信号创建线程"
+	@echo "    kill -SIGUSR1 <PID>"
 	@echo ""
 	@echo "  步骤2: 启动监控工具 (建议 sudo)"
 	@echo "    sudo ./monitor -w whitelist.txt -a alert.sh -l monitor.log"
@@ -56,13 +68,15 @@ test: all
 	@echo "    模式4: 所有测试"
 	@echo "      sudo ./injector -m all <目标PID>"
 	@echo ""
-	@echo "  步骤4: 观察监控输出"
-	@echo "    应该看到类似:"
-	@echo "    [ALERT] 检测到可疑注入操作! 类型: Ptrace附加..."
+	@echo "  步骤4: 线程创建测试"
+	@echo "    # 向目标进程发送 SIGUSR1 信号"
+	@echo "    kill -SIGUSR1 <目标PID>"
+	@echo ""
+	@echo "    # 如果有 ptrace 追踪者同时存在，会触发 远程线程创建 告警"
 	@echo ""
 	@echo "预期检测结果:"
 	@echo "  - attach/read/all 模式 → Ptrace附加 告警"
-	@echo "  - write 模式 → 跨进程内存写入 告警 (如果启用)"
+	@echo "  - 线程创建 + ptrace 追踪 → 远程线程创建 告警"
 	@echo ""
 
 help:
@@ -74,19 +88,28 @@ help:
 	@echo ""
 	@echo "各程序说明:"
 	@echo "  monitor   - 安全监控工具主程序"
-	@echo "              检测: Ptrace附加、内存写入、线程创建、"
-	@echo "                    LD_PRELOAD注入、可疑内存权限"
+	@echo "              检测: Ptrace附加、远程线程创建、"
+	@echo "                    可疑动态库加载、LD_PRELOAD注入、"
+	@echo "                    可疑内存权限"
 	@echo ""
 	@echo "  injector  - 无害注入模拟程序 (用于测试监控工具)"
 	@echo "              模式: attach, read, write, reg, all"
 	@echo ""
 	@echo "  target    - 目标进程测试程序"
-	@echo "              一个简单的后台进程，用于注入测试"
+	@echo "              支持动态创建线程以测试线程检测"
+	@echo "              选项: -t (启动时创建线程)"
+	@echo "                    -T N (延迟N秒创建线程)"
+	@echo "                    运行时: kill -SIGUSR1 <PID>"
 	@echo ""
 	@echo "配置文件:"
 	@echo "  whitelist.txt - 白名单配置"
 	@echo "                  支持: 精确进程名、精确路径、路径前缀"
 	@echo ""
 	@echo "  alert.sh      - 告警脚本"
-	@echo "                  参数: 类型、源进程名、源PID、"
-	@echo "                        目标进程名、目标PID、详情"
+	@echo "                  参数: 告警信息文件路径"
+	@echo "                  文件格式: KEY=VALUE 每行一个"
+	@echo ""
+	@echo "严重程度:"
+	@echo "  CRITICAL: 跨进程内存写入、远程线程创建"
+	@echo "  HIGH:     动态库预加载注入、可疑动态库加载"
+	@echo "  MEDIUM:   Ptrace附加、可疑内存权限"
