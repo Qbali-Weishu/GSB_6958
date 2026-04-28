@@ -1,0 +1,25 @@
+# 安全监控工具白名单文件
+# 每行一个进程名或可执行文件路径片段
+# 匹配方式为子字符串匹配（strstr）
+# 以 # 开头的行为注释行
+
+# 合法调试工具（这些是预期会使用 ptrace 的程序）
+gdb
+strace
+ltrace
+gdbserver
+lldb
+
+# 系统诊断工具
+systemd
+dbus-daemon
+polkitd
+
+# 开发工具
+valgrind
+perf
+ebpf
+bpftrace
+
+# 注意：白名单中的进程及其目标进程都不会触发告警
+# 这是为了避免对正常调试和诊断操作产生误报
